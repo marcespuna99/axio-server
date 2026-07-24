@@ -4262,14 +4262,14 @@ async def test_geo_fit_names_the_missing_spokes(extension, device, builder, hub)
     assert "no fresh rolling TWR summary from A7" in response.body["reason"]
 
 
-async def test_geo_fit_rejects_summary_peers_outside_the_cell(
+async def test_geo_fit_rejects_a_responder_missing_its_a0_range(
     extension, device, builder, hub
 ):
     positions = _setup_anchor_calibration_fleet(extension, device)
     await discover(extension, device)
     await adopt_from(extension, builder, hub)
 
-    # A5 reports a peer other than A0.
+    # A5 reports only a non-A0 peer, so its A0 spoke cannot be extracted.
     summary = _rolling_summary(positions)
     summary["ranges"][4]["measuredPeerMac"] = 0x0063
     response = await _fit_after_summary(
@@ -4277,7 +4277,107 @@ async def test_geo_fit_rejects_summary_peers_outside_the_cell(
     )
 
     assert response.body["type"] == "ACK-NAK"
-    assert "A5 summary does not contain exactly its A0 range" in response.body["reason"]
+    assert "A5 summary does not contain its A0 range" in response.body["reason"]
+
+
+async def test_geo_fit_extracts_the_a0_spoke_from_a_polluted_summary(
+    extension, device, builder, hub
+):
+    """A noisy RF environment can make a responder report extra peers besides
+    A0. The fit must use that responder's A0 range and ignore the rest, not
+    reject the whole capture."""
+    from flockwave.server.ext.rtls.fit import on_twr_summary
+
+    positions = _setup_anchor_calibration_fleet(extension, device)
+    await discover(extension, device)
+    await adopt_from(extension, builder, hub)
+
+    def a0_range(index):
+        distance = sum(value * value for value in positions[index]) ** 0.5
+        return {"peerMac": 1, "distanceM": distance, "madM": 0.005, "count": 80}
+
+    response = {}
+
+    async def request():
+        message = make_message(
+            builder, {"type": "X-RTLS-GEO", "op": "fit", "mode": "strict"}
+        )
+        response["value"] = await extension._handle_RTLS_GEO(message, None, hub)
+
+    async with trio.open_nursery() as nursery:
+        nursery.start_soon(request)
+        await trio.testing.wait_all_tasks_blocked()
+        now = time.monotonic()
+        for index in range(1, 8):
+            ranges = [a0_range(index)]
+            if index == 3:  # A3 also heard a stray anchor — extract A0 only
+                ranges.append(
+                    {"peerMac": 0x0063, "distanceM": 4.2, "madM": 0.01, "count": 40}
+                )
+            on_twr_summary(
+                extension,
+                70 + index,
+                {
+                    "version": 1,
+                    "sequence": 1 + index,
+                    "validMask": 0x21 if index == 3 else 0x01,
+                    "timeBootMs": 1000 + index,
+                    "ranges": ranges,
+                },
+                now,
+            )
+
+    body = response["value"].body
+    assert body["type"] == "X-RTLS-GEO", body
+    assert body["strict"]["accepted"]
+    assert abs(body["strict"]["parameters"]["lengthM"] - 20.0) < 1e-3
+
+
+async def test_geo_fit_rejects_an_over_skewed_capture(extension, device, builder, hub):
+    """Seven fresh, post-request responder generations whose receive times
+    span more than the skew bound are not one coherent capture."""
+    from flockwave.server.ext.rtls.fit import MAX_CAPTURE_SKEW_S, on_twr_summary
+
+    positions = _setup_anchor_calibration_fleet(extension, device)
+    await discover(extension, device)
+    await adopt_from(extension, builder, hub)
+
+    def a0_range(index):
+        distance = sum(value * value for value in positions[index]) ** 0.5
+        return {"peerMac": 1, "distanceM": distance, "madM": 0.005, "count": 80}
+
+    response = {}
+
+    async def request():
+        message = make_message(
+            builder,
+            {"type": "X-RTLS-GEO", "op": "fit", "mode": "strict", "timeout": 0.2},
+        )
+        response["value"] = await extension._handle_RTLS_GEO(message, None, hub)
+
+    async with trio.open_nursery() as nursery:
+        nursery.start_soon(request)
+        await trio.testing.wait_all_tasks_blocked()
+        # slightly-future receive stamps keep every generation "fresh" while
+        # spanning > MAX_CAPTURE_SKEW_S; A7 lands late.
+        base = time.monotonic()
+        for index in range(1, 8):
+            received_at = base + (MAX_CAPTURE_SKEW_S + 0.3 if index == 7 else 0.05)
+            on_twr_summary(
+                extension,
+                70 + index,
+                {
+                    "version": 1,
+                    "sequence": 1 + index,
+                    "validMask": 0x01,
+                    "timeBootMs": 1000 + index,
+                    "ranges": [a0_range(index)],
+                },
+                received_at,
+            )
+
+    assert response["value"].body["type"] == "ACK-NAK"
+    assert "responder summary skew" in response["value"].body["reason"]
 
 
 async def test_geo_fit_requires_the_four_tripod_anchor_count(

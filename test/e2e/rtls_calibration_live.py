@@ -321,15 +321,21 @@ async def _observe_summaries(ext: RtlsExtension) -> None:
     )
 
 
+#: Transient timing NAKs that a concurrent build matrix can provoke by
+#: stalling one responder's 1 Hz publish tick — retried, not fatal. A
+#: freshness timeout is one; a skew rejection (one responder late while the
+#: others stay fresh) is the other, new with distributed captures.
+_RETRYABLE_FIT_NAKS = ("no fresh rolling TWR summary", "responder summary skew")
+
+
 async def _run_strict_fit(ext: RtlsExtension) -> dict:
-    """One strict fit, retrying only a summary-freshness timeout (a
-    concurrent build matrix can stall the 1 Hz publish tick past the
-    fit wait); every other failure propagates untouched."""
+    """One strict fit, retrying only transient timing NAKs; every other
+    failure propagates untouched."""
     for attempt in range(3):
         try:
             return await run_fit(ext, mode="strict")
         except ValueError as ex:
-            if "no fresh rolling TWR summary" in str(ex) and attempt < 2:
+            if any(nak in str(ex) for nak in _RETRYABLE_FIT_NAKS) and attempt < 2:
                 log.warning("strict fit retried: %s", ex)
                 continue
             raise

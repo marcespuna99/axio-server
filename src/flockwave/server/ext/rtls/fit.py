@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from dataclasses import dataclass
 from statistics import median
@@ -17,6 +18,8 @@ from .anchor_geometry import (
 )
 from .extension import _decoded_device_params
 from .geometry import get_canonical
+
+log = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from .extension import RtlsExtension
@@ -261,7 +264,13 @@ def _resolve_observations(
     summaries: Sequence[DeviceTwrSummary],
     anchors: Sequence[_Anchor],
 ) -> tuple[tuple[_CaptureSource, ...], tuple[RangeObservation, ...]]:
-    """Validate seven responder-owned A0 spokes and normalize for the solver."""
+    """Extract each responder's A0 spoke and normalize it for the solver.
+
+    A responder normally reports only its A0 range, but a noisy RF environment
+    (a stray second initiator, an overlapping cell, or a mis-provisioned peer
+    MAC) can add extra peers. We use the A0 range and ignore the rest; only a
+    summary that carries **no** A0 range is a hard failure, because then the
+    spoke genuinely cannot be extracted."""
     a0 = anchors[0]
     sources: list[_CaptureSource] = []
     observations: list[RangeObservation] = []
@@ -272,16 +281,18 @@ def _resolve_observations(
                 f"A{anchor.index} rolling-summary protocol version "
                 f"{summary.version} is unsupported"
             )
-        if summary.valid_mask != 0x01:
-            raise ValueError(
-                f"A{anchor.index} summary has peer mask "
-                f"0x{summary.valid_mask:02x}; expected only A0"
+        measured = next(
+            (item for item in summary.ranges if item.peer_mac == a0.mac), None
+        )
+        if measured is None:
+            raise ValueError(f"A{anchor.index} summary does not contain its A0 range")
+        if len(summary.ranges) > 1:
+            log.warning(
+                "A%d reported %d inter-anchor peer(s) besides A0; using its A0 "
+                "spoke only (check for a stray initiator or overlapping cell)",
+                anchor.index,
+                len(summary.ranges) - 1,
             )
-        if len(summary.ranges) != 1 or summary.ranges[0].peer_mac != a0.mac:
-            raise ValueError(
-                f"A{anchor.index} summary does not contain exactly its A0 range"
-            )
-        measured = summary.ranges[0]
         if measured.count < MIN_SAMPLES_PER_PAIR:
             raise ValueError(
                 f"A{anchor.index} summary has {measured.count} samples; "
